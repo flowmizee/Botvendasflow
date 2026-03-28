@@ -1,0 +1,1147 @@
+import makeWASocket, {
+  fetchLatestBaileysVersion,
+  useMultiFileAuthState,
+  delay,
+  DisconnectReason,
+  downloadMediaMessage,
+} from '@whiskeysockets/baileys';
+
+import qrcode from 'qrcode-terminal';
+import fs from 'fs';
+import { exec } from 'child_process';
+import OpenAI from 'openai';
+import { GROQ_API_KEY } from './config.js';
+
+// ================= CONFIG =================
+const buffers = {};
+const filaEnvio = [];
+const estadoConversas = {};
+let processandoFila = false;
+let reconnectAttempts = 0;
+let reconnecting = false;
+const historicoAberturas = {};
+
+// ================= IA =================
+const client = new OpenAI({
+  apiKey: GROQ_API_KEY,
+  baseURL: 'https://api.groq.com/openai/v1',
+});
+
+// ================= MODELOS =================
+const modelos = [
+  'llama-3.1-8b-instant',
+  'qwen/qwen3-32b',
+  'openai/gpt-oss-20b',
+  'groq/compound',
+];
+
+// ================= UTIL =================
+function normalizarNumero(numero) {
+  return String(numero || '').replace(/\D/g, '');
+}
+
+function obterEstadoConversa(numero) {
+  if (!estadoConversas[numero]) {
+    estadoConversas[numero] = {
+      temRespostaBot: false,
+      primeiraInteracao: true,
+      ultimaIntencao: null,
+      encerrada: false,
+    };
+  }
+  return estadoConversas[numero];
+}
+
+function marcarConversaEncerrada(numero) {
+  const estado = obterEstadoConversa(numero);
+  estado.encerrada = true;
+}
+
+function limparTimersBuffers() {
+  for (const key of Object.keys(buffers)) {
+    if (buffers[key]?.timer) clearTimeout(buffers[key].timer);
+    delete buffers[key];
+  }
+}
+
+function limparEstadosConversa() {
+  for (const key of Object.keys(estadoConversas)) {
+    delete estadoConversas[key];
+  }
+}
+
+function extrairEstabelecimento(linha) {
+  const limpa = String(linha || '')
+    .replace(/^\d+\.\s*/, '')
+    .trim();
+
+  if (!limpa) return { nome: '', endereco: '' };
+
+  const partes = limpa.split(',').map(p => p.trim()).filter(Boolean);
+
+  return {
+    nome: partes[0] || '',
+    endereco: partes.slice(1).join(', ').trim() || '',
+  };
+}
+
+function gerarVariantesTelefoneBR(numero) {
+  const digits = normalizarNumero(numero);
+  const variantes = new Set();
+
+  if (!digits) return [];
+
+  const add = (v) => {
+    if (v) variantes.add(v);
+  };
+
+  add(digits);
+
+  const sem55 = digits.startsWith('55') && digits.length > 2 ? digits.slice(2) : digits;
+  add(sem55);
+
+  if (sem55.length === 11 && sem55[2] === '9') {
+    add(sem55.slice(0, 2) + sem55.slice(3));
+  }
+
+  if (sem55.length === 10) {
+    add(sem55.slice(0, 2) + '9' + sem55.slice(2));
+  }
+
+  if (digits.startsWith('55')) {
+    const local = digits.slice(2);
+    add(local);
+
+    if (local.length === 11 && local[2] === '9') {
+      add(local.slice(0, 2) + local.slice(3));
+    }
+
+    if (local.length === 10) {
+      add(local.slice(0, 2) + '9' + local.slice(2));
+    }
+  }
+
+  return [...variantes];
+}
+
+function numeroCombina(a, b) {
+  const ca = gerarVariantesTelefoneBR(a);
+  const cb = gerarVariantesTelefoneBR(b);
+  return ca.some(x => cb.includes(x));
+}
+
+function obterNumeroRemetente(msg, jid) {
+  const candidatos = [
+    msg?.key?.participantPn,
+    msg?.key?.senderPn,
+    msg?.key?.participantLid,
+    msg?.key?.senderLid,
+    jid?.split('@')[0],
+  ];
+
+  for (const candidato of candidatos) {
+    const n = normalizarNumero(candidato);
+    if (n) return n;
+  }
+
+  return '';
+}
+
+function escolherAleatorio(lista) {
+  return lista[Math.floor(Math.random() * lista.length)];
+}
+
+function removerAspas(texto) {
+  return String(texto || '')
+    .replace(/[“”„‟«»]/g, '')
+    .replace(/['"]/g, '')
+    .trim();
+}
+
+function limparRespostaInicial(texto) {
+  return removerAspas(
+    String(texto || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^(oi|olá|ola|bom dia|boa tarde|boa noite)[,!\s]*/i, '')
+      .trim()
+  );
+}
+
+function contarFrases(texto) {
+  const t = String(texto || '').trim();
+  if (!t) return 0;
+  return t.split(/[.!?]+/).map(s => s.trim()).filter(Boolean).length;
+}
+
+function detectarPerguntaContextual(texto) {
+  const t = String(texto || '').toLowerCase();
+
+  if (/(onde\s+você\s+mora|onde\s+voce\s+mora|mora\s+onde|cidade\s+que\s+você\s+mora|cidade\s+que\s+voce\s+mora)/i.test(t)) {
+    return 'onde_mora';
+  }
+
+  if (/(seu\s+instagram|instagram|insta)/i.test(t)) {
+    return 'instagram';
+  }
+
+  if (/(seu\s+nome|qual\s+seu\s+nome|como\s+se\s+chama|quem\s+é\s+você|quem\s+e\s+você|quem\s+e\s+voce)/i.test(t)) {
+    return 'nome';
+  }
+
+  if (/(como\s+conseguiu\s+meu\s+número|como\s+conseguiu\s+meu\s+numero|de\s+onde\s+tirou\s+meu\s+número|de\s+onde\s+tirou\s+meu\s+numero|como\s+achou\s+meu\s+número|como\s+achou\s+meu\s+numero)/i.test(t)) {
+    return 'origem_numero';
+  }
+
+  if (/(golpe|é\s+golpe|e\s+golpe|fraude|confiar|confiável|confiavel)/i.test(t)) {
+    return 'golpe';
+  }
+
+  return null;
+}
+
+function responderPerguntaContextual(tipo) {
+  const respostas = {
+    onde_mora: [
+      'Moro em Paulo Ramos - Maranhão. Tenho um negócio digital e atendo empresas da região e também clientes online em todo o Brasil.',
+    ],
+    instagram: [
+      'Meu Instagram é renimarfilho.',
+    ],
+    nome: [
+      'Meu nome é Renimar Filho. Sou desenvolvedor Web e entendo de Marketing e Tecnologia.',
+    ],
+    origem_numero: [
+      'O estabelecimento aparece no Google e no Google Maps (Google Meu Negócio), e como o número é público, eu acabei encontrando por lá.',
+    ],
+    golpe: [
+      'Não é golpe. Trabalho sério, entrego primeiro e só recebo depois que tudo estiver pronto.',
+    ],
+  };
+
+  return escolherAleatorio(respostas[tipo] || ['']);
+}
+
+function detectarIntencao(texto, estado = {}) {
+  const t = String(texto || '').toLowerCase().trim();
+
+  if (!t) return 'abordagem';
+
+  if (/(não\s+sou\s+eu|nao\s+sou\s+eu|não\s+é\s+ele|nao\s+é\s+ele|não\s+é\s+ela|nao\s+é\s+ela|não\s+é\s+esse\s+número|nao\s+é\s+esse\s+numero|número\s+errado|numero\s+errado|mudou\s+de\s+número|mudou\s+de\s+numero|trocou\s+de\s+número|trocou\s+de\s+numero|já\s+mudou\s+de\s+número|ja\s+mudou\s+de\s+numero|não\s+conheço|nao\s+conheço|aqui\s+não|aqui\s+nao|quem\s+usa\s+esse\s+número|quem\s+usa\s+esse\s+numero|responsável\s+não\s+sou\s+eu|responsavel\s+não\s+sou\s+eu|não\s+é\s+daqui|nao\s+é\s+daqui|já\s+não\s+usa|ja\s+nao\s+usa|esse\s+número\s+não\s+é\s+meu|esse\s+numero\s+nao\s+e\s+meu|não\s+é\s+dele|nao\s+é\s+dele|não\s+é\s+do\s+dono|nao\s+é\s+do\s+dono|não\s+sou\s+o\s+dono|nao\s+sou\s+o\s+dono|número\s+não\s+pertence|numero\s+nao\s+pertence|contato\s+errado|errado|engano)/i.test(t)) {
+    return 'wrong_contact';
+  }
+
+  if (/(sim\s*sou\s*eu|sou\s*eu\s*mesmo|sou\s*eu|pode\s+falar|pode\s+mandar|fala\s+com\s+ele|falando\s+com\s+ele|falando\s+com\s+ela|é\s+ele|e\s+ele|é\s+ela|e\s+ela|pode\s+ser|quem\s+fala\s+é\s+ele|quem\s+fala\s+é\s+ela)/i.test(t)) {
+    return 'confirmacao';
+  }
+
+  if (!estado?.temRespostaBot && estado?.primeiraInteracao) {
+    return 'abordagem';
+  }
+
+  if (/(preç|valor|custa|orçamento|orcamento|investimento|quanto|caro)/i.test(t)) {
+    return 'precificacao';
+  }
+
+  if (/(manda|envi|inform|info|detalh|exempl|mostra|quero ver|catálogo|catalogo)/i.test(t)) {
+    return 'informacao';
+  }
+
+  if (/(não|nao|já tenho|ja tenho|sem interesse|agora não|agora nao|depois|talvez|não quero|nao quero|não preciso|nao preciso|sem tempo|agora não dá|agora nao da)/i.test(t)) {
+    return 'objecao';
+  }
+
+  if (/(interess|curioso|quero|vamos|pode ser|beleza|perfeito|manda aí|manda ai|fechou|segue|pode mandar)/i.test(t)) {
+    return 'interesse';
+  }
+
+  if (t.length < 35) {
+    return 'abordagem';
+  }
+
+  return 'continuidade';
+}
+
+function promptTemBaseObrigatoria(promptBase) {
+  return /ESTRUTURA DA RESPOSTA\s*/i.test(String(promptBase || ''));
+}
+
+function escolherAberturaInicial(numero) {
+  const chave = `${numero}::abordagem_inicial`;
+  const opcoes = [
+    'Desculpa a mensagem inesperada. É que',
+    'Desculpa te chamar assim. É que',
+    'Desculpa mandar mensagem do nada. É que',
+    'Foi mal aparecer do nada. É que',
+    'Perdão pela mensagem inesperada. É que',
+  ];
+
+  const ultima = historicoAberturas[chave];
+  let escolhida = escolherAleatorio(opcoes);
+
+  if (opcoes.length > 1 && escolhida === ultima) {
+    const idx = (opcoes.indexOf(escolhida) + 1) % opcoes.length;
+    escolhida = opcoes[idx];
+  }
+
+  historicoAberturas[chave] = escolhida;
+  return escolhida;
+}
+
+function escolherAberturaPorIntencao(numero, intencao, primeiraInteracao = false) {
+  if (primeiraInteracao && intencao === 'abordagem') {
+    return escolherAberturaInicial(numero);
+  }
+
+  const chave = `${numero}::${intencao}`;
+
+  const porIntencao = {
+    abordagem: [
+      'É que',
+      'Desculpa a mensagem inesperada. É que',
+      'Desculpa te chamar assim. É que',
+      'Tudo bem? É que',
+    ],
+    confirmacao: [
+      'Perfeito, então',
+      'Ótimo, então',
+      'Boa, então',
+      'Certo,',
+    ],
+    continuidade: [
+      'Dando sequência ao que eu estava comentando,',
+      'Só continuando aqui rapidinho,',
+      'Pegando o gancho do que eu falei,',
+      'Passando só para completar o que te falei,',
+    ],
+    precificacao: [
+      'É que, sobre o valor que você comentou,',
+      'Sobre o investimento,',
+      'Como você perguntou sobre preço,',
+      'Entendendo a parte do valor,',
+    ],
+    informacao: [
+      'Perfeito, então',
+      'Claro, vou te explicar melhor,',
+      'Sem problema,',
+      'Rapidinho, só para te situar,',
+    ],
+    objecao: [
+      'Entendo total,',
+      'Sem problema,',
+      'Claro, faz sentido,',
+      'Tranquilo,',
+    ],
+    interesse: [
+      'Boa,',
+      'Perfeito,',
+      'Ótimo,',
+      'Que bom,',
+    ],
+    wrong_contact: [
+      'Desculpa,',
+      'Foi mal,',
+      'Perdão,',
+      'Foi engano,',
+    ],
+  };
+
+  const opcoes = porIntencao[intencao] || porIntencao.continuity;
+  const ultima = historicoAberturas[chave];
+
+  let escolhida = escolherAleatorio(opcoes);
+
+  if (opcoes.length > 1 && escolhida === ultima) {
+    const idx = (opcoes.indexOf(escolhida) + 1) % opcoes.length;
+    escolhida = opcoes[idx];
+  }
+
+  historicoAberturas[chave] = escolhida;
+  return escolhida;
+}
+
+function gerarSaidaContatoErrado() {
+  const opcoes = [
+    'Desculpa, foi engano.',
+    'Foi mal, peguei o número errado.',
+    'Perdão, achei que fosse o contato certo.',
+    'Desculpa aí, me confundi.',
+  ];
+
+  return escolherAleatorio(opcoes);
+}
+
+function montarMensagemPrimeiroContato(nome, endereco, intencao, numero) {
+  const abertura = escolherAberturaInicial(numero);
+
+  const corpo = {
+    abordagem: [
+      `eu estava vendo o perfil de vocês ${nome} e, se não me engano, vocês atendem na ${endereco}, certo?`,
+      `eu dei uma olhada no perfil de vocês ${nome} e, se não me engano, vocês atendem na ${endereco}, certo?`,
+      `eu estava acompanhando o perfil de vocês ${nome} e, se não me engano, vocês ficam na ${endereco}, certo?`,
+    ],
+    confirmacao: [
+      `eu estava vendo o perfil de vocês ${nome} e, se não me engano, vocês atendem na ${endereco}, certo?`,
+      `eu dei uma olhada no perfil de vocês ${nome} e percebi que vocês atendem na ${endereco}, certo?`,
+      `eu reparei no perfil de vocês ${nome} e notei que vocês ficam na ${endereco}, certo?`,
+    ],
+    continuidade: [
+      `eu estava vendo o perfil de vocês ${nome} e, se não me engano, vocês atendem na ${endereco}, certo?`,
+      `eu dei uma olhada no perfil de vocês ${nome} e, se não me engano, vocês ficam na ${endereco}, certo?`,
+      `eu reparei no perfil de vocês ${nome} e, pelo que vi, vocês atendem na ${endereco}, certo?`,
+    ],
+  };
+
+  const ideia = {
+    abordagem: [
+      'Tive uma ideia que pode ajudar destacar seus produtos e aumentar o interesse das pessoas que estão nas redes sociais vendo seu trabalho.',
+      'Tive uma ideia simples que pode fazer seus produtos chamarem muito mais atenção nas redes sociais.',
+      'Me veio uma ideia que pode ajudar seus produtos a chamarem bem mais atenção nas redes sociais.',
+    ],
+    confirmacao: [
+      'Tive uma ideia que pode ajudar destacar seus produtos e aumentar o interesse das pessoas que estão nas redes sociais vendo seu trabalho.',
+      'Me veio uma ideia que pode fazer seus produtos chamarem bem mais atenção nas redes sociais.',
+      'Eu pensei numa forma simples de destacar mais o que vocês oferecem e gerar mais interesse nas redes sociais.',
+    ],
+    continuidade: [
+      'Tive uma ideia que pode ajudar destacar seus produtos e aumentar o interesse das pessoas que estão nas redes sociais vendo seu trabalho.',
+      'Me veio uma ideia que pode fazer seus produtos chamarem bem mais atenção nas redes sociais.',
+      'Eu pensei numa forma simples de destacar mais o que vocês oferecem e gerar mais interesse nas redes sociais.',
+    ],
+  };
+
+  const fechamento = {
+    abordagem: [
+      'Posso mostrar um exemplo rapidinho, sem compromisso?',
+      'Quer ver um exemplo rapidinho, sem compromisso?',
+      'Posso te mostrar um exemplo rápido, sem compromisso?',
+    ],
+    confirmacao: [
+      'Posso mostrar um exemplo rapidinho, sem compromisso?',
+      'Quer ver como ficaria na prática, sem compromisso?',
+      'Posso te mostrar um exemplo rápido, sem compromisso?',
+    ],
+    continuidade: [
+      'Posso mostrar um exemplo rapidinho, sem compromisso?',
+      'Quer ver um exemplo aplicado no seu caso?',
+      'Posso te mostrar rapidinho como ficaria, sem compromisso?',
+    ],
+  };
+
+  return removerAspas(
+    `${abertura} ${escolherAleatorio(corpo[intencao] || corpo.abordagem)} ${escolherAleatorio(ideia[intencao] || ideia.abordagem)} ${escolherAleatorio(fechamento[intencao] || fechamento.abordagem)}`
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
+}
+
+function gerarFallbackHumanizado(nome, endereco, intencao, numero, primeiraInteracao = false) {
+  if (intencao === 'wrong_contact') {
+    return gerarSaidaContatoErrado();
+  }
+
+  if (primeiraInteracao) {
+    return montarMensagemPrimeiroContato(nome, endereco, intencao, numero);
+  }
+
+  const abertura = escolherAberturaPorIntencao(numero, intencao, false);
+
+  const meios = {
+    confirmacao: [
+      `eu estava vendo o perfil de vocês ${nome} e, se não me engano, vocês atendem na ${endereco}, certo?`,
+      `eu dei uma olhada no perfil de vocês ${nome} e percebi que vocês atendem na ${endereco}, certo?`,
+      `eu reparei no perfil de vocês ${nome} e notei que vocês ficam na ${endereco}, certo?`,
+    ],
+    continuidade: [
+      `eu estava acompanhando o que vocês fazem por aí e, se não me engano, vocês atendem na ${endereco}, certo?`,
+      `eu vi o perfil de vocês ${nome} e percebi que vocês atendem na ${endereco}, certo?`,
+      `eu estava vendo como vocês trabalham e, se não me engano, vocês atendem na ${endereco}, certo?`,
+    ],
+    precificacao: [
+      'eu consigo te mostrar uma ideia que pode fazer sentido pelo retorno e pelo tipo de divulgação que vocês procuram.',
+      'eu pensei numa forma que pode compensar bastante dentro do que vocês querem divulgar.',
+      'eu tenho uma sugestão que pode encaixar bem no que vocês procuram sem pesar no processo.',
+    ],
+    informacao: [
+      'eu consigo te mostrar de forma simples como isso pode funcionar no caso de vocês.',
+      'eu posso te explicar rapidinho a ideia e te mostrar um caminho mais claro.',
+      'eu posso te passar um exemplo curto para ficar mais fácil de visualizar.',
+    ],
+    objecao: [
+      'eu entendo total, por isso a ideia é ser bem direto e sem compromisso.',
+      'sem pressão nenhuma, a intenção é só te mostrar uma possibilidade real.',
+      'a proposta é justamente ser algo leve e prático, sem te tomar tempo.',
+    ],
+    interesse: [
+      'isso já ajuda bastante porque dá para ir direto ao ponto e mostrar algo útil.',
+      'ótimo, então eu consigo te mostrar um exemplo prático bem rápido.',
+      'perfeito, aí eu consigo te mostrar algo que faça sentido de verdade.',
+    ],
+  };
+
+  const fechamentos = {
+    confirmacao: [
+      'Posso te mostrar rapidinho como ficaria no caso de vocês?',
+      'Quer que eu te mostre um exemplo direto no perfil de vocês?',
+      'Se eu te mostrar agora, você consegue me dizer o que acha?',
+    ],
+    continuidade: [
+      'Quer que eu te mostre a ideia rapidinho?',
+      'Posso te mostrar esse exemplo em seguida?',
+      'Se fizer sentido, eu te mostro agora rapidinho.',
+    ],
+    precificacao: [
+      'Se quiser, eu te mostro rapidinho como isso funcionaria?',
+      'Posso te mostrar um exemplo prático para você entender melhor?',
+      'Quer que eu te passe um exemplo direto para visualizar melhor?',
+    ],
+    informacao: [
+      'Posso te mostrar um exemplo bem rápido?',
+      'Quer que eu te explique com um exemplo simples?',
+      'Se ajudar, eu te mostro agora mesmo.',
+    ],
+    objecao: [
+      'Posso te mostrar sem compromisso?',
+      'Quer que eu te mostre de forma bem simples?',
+      'Se eu te mostrar rapidinho, você consegue avaliar melhor?',
+    ],
+    interesse: [
+      'Posso te mostrar um exemplo agora?',
+      'Quer que eu já te apresente a ideia?',
+      'Se quiser, eu te mostro o exemplo rapidinho.',
+    ],
+  };
+
+  const trechoMeio = escolherAleatorio(meios[intencao] || meios.continuity || meios.continuidade);
+  const trechoFim = escolherAleatorio(fechamentos[intencao] || fechamentos.continuity || fechamentos.continuidade);
+
+  let resposta = `${abertura} ${trechoMeio} ${trechoFim}`;
+  resposta = removerAspas(resposta.replace(/\s+/g, ' ').trim());
+
+  return resposta;
+}
+
+async function salvarLogErroIA(modelo, promptBase, texto, erro) {
+  try {
+    const nomeArquivo = `erro_ia_${Date.now()}_${modelo.replace(/[^\w.-]+/g, '_')}.txt`;
+    fs.writeFileSync(
+      nomeArquivo,
+      [
+        `MODELO: ${modelo}`,
+        `ERRO: ${erro?.message || erro}`,
+        '',
+        'PROMPT BASE:',
+        promptBase,
+        '',
+        'MENSAGEM DO CLIENTE:',
+        texto,
+      ].join('\n'),
+      'utf-8'
+    );
+  } catch {}
+}
+
+// ================= NICHOS =================
+function carregarNichos() {
+  const nichos = [];
+
+  for (let i = 1; i <= 10; i++) {
+    const numerosFile = `numeros${i}.txt`;
+    const promptFile = `prompt${i}.txt`;
+    const mensagensFile = `mensagens${i}.txt`;
+
+    if (!fs.existsSync(numerosFile)) continue;
+
+    const numeros = fs.readFileSync(numerosFile, 'utf-8')
+      .split('\n')
+      .map(n => normalizarNumero(n))
+      .filter(Boolean);
+
+    const prompt = fs.existsSync(promptFile)
+      ? fs.readFileSync(promptFile, 'utf-8').trim()
+      : '';
+
+    const estabelecimentos = fs.existsSync(mensagensFile)
+      ? fs.readFileSync(mensagensFile, 'utf-8')
+          .split('\n')
+          .map(l => l.trim())
+          .filter(Boolean)
+          .map(extrairEstabelecimento)
+          .filter(e => e.nome || e.endereco)
+      : [];
+
+    nichos.push({ numeros, prompt, estabelecimentos });
+  }
+
+  return nichos;
+}
+
+function obterNichoPorNumero(numero, nichos) {
+  return nichos.find(nicho => nicho.numeros.some(n => numeroCombina(n, numero))) || null;
+}
+
+function obterPrompt(numero, nichos) {
+  const nicho = obterNichoPorNumero(numero, nichos);
+  return nicho?.prompt || 'Você é um assistente natural, educado e objetivo.';
+}
+
+function obterDadosEstabelecimento(numero, nichos) {
+  const nicho = obterNichoPorNumero(numero, nichos);
+
+  if (!nicho) {
+    return { nome: 'ESTABELECIMENTO', endereco: 'ENDEREÇO' };
+  }
+
+  const idx = nicho.numeros.findIndex(n => numeroCombina(n, numero));
+  const dados = nicho.estabelecimentos[idx] || nicho.estabelecimentos[0] || null;
+
+  return {
+    nome: dados?.nome || 'ESTABELECIMENTO',
+    endereco: dados?.endereco || 'ENDEREÇO',
+  };
+}
+
+// ================= TEMPOS =================
+function tempoEsperaAleatorio() {
+  const tempos = [40000, 45000, 57000, 65000];
+  const t = tempos[Math.floor(Math.random() * tempos.length)];
+  console.log(`⏳ Tempo de espera: ${t / 1000}s`);
+  return t;
+}
+
+function tempoDigitandoAleatorio() {
+  const tempos = [5000, 8000, 12000, 15000];
+  const t = tempos[Math.floor(Math.random() * tempos.length)];
+  console.log(`⌨️ Digitando: ${t / 1000}s`);
+  return t;
+}
+
+function tempoDebounce() {
+  const tempos = [8000, 10000, 12000];
+  const t = tempos[Math.floor(Math.random() * tempos.length)];
+  console.log(`⏱️ Aguardando mensagens: ${t / 1000}s`);
+  return t;
+}
+
+// ================= FILA GLOBAL DE ENVIO =================
+async function manterDigitando(sock, jid, duracaoMs) {
+  try {
+    await sock.presenceSubscribe(jid);
+  } catch {}
+
+  try {
+    await sock.sendPresenceUpdate('composing', jid);
+  } catch {}
+
+  const passo = 3500;
+  let restante = Math.max(0, duracaoMs);
+
+  while (restante > 0) {
+    const espera = Math.min(passo, restante);
+    await delay(espera);
+    restante -= espera;
+
+    if (restante > 0) {
+      try {
+        await sock.sendPresenceUpdate('composing', jid);
+      } catch {}
+    }
+  }
+
+  try {
+    await sock.sendPresenceUpdate('paused', jid);
+  } catch {}
+}
+
+function enfileirarResposta(job) {
+  filaEnvio.push(job);
+  processarFila();
+}
+
+async function processarFila() {
+  if (processandoFila) return;
+  processandoFila = true;
+
+  try {
+    while (filaEnvio.length > 0) {
+      const job = filaEnvio.shift();
+      if (!job) continue;
+
+      const { sock, jid, resposta, numero } = job;
+
+      try {
+        const espera = tempoEsperaAleatorio();
+        await delay(espera);
+
+        console.log(`💬 Status: Digitando para ${jid}...`);
+        const digitando = tempoDigitandoAleatorio();
+        await manterDigitando(sock, jid, digitando);
+
+        console.log(`📤 Enviando resposta para ${jid}...`);
+        await sock.sendMessage(jid, { text: resposta });
+
+        const estado = obterEstadoConversa(numero);
+        estado.temRespostaBot = true;
+        estado.primeiraInteracao = false;
+
+        console.log(`✅ Mensagem enviada para ${jid}`);
+      } catch (err) {
+        console.log(`❌ Erro envio para ${jid}:`, err.message);
+      }
+    }
+  } finally {
+    processandoFila = false;
+  }
+}
+
+// ================= MODELO =================
+function escolherModelo(texto) {
+  const t = String(texto || '').toLowerCase();
+
+  if (t.includes('preço') || t.includes('valor') || t.includes('comprar')) {
+    return 'qwen/qwen3-32b';
+  }
+
+  if (String(texto || '').length > 200) {
+    return 'openai/gpt-oss-20b';
+  }
+
+  return 'llama-3.1-8b-instant';
+}
+
+function construirInstrucao(promptBase, nome, endereco, intencao, texto, primeiraInteracao) {
+  const baseObrigatoria = promptTemBaseObrigatoria(promptBase);
+
+  return `
+Você é um assistente de vendas especializado em abordagem via WhatsApp.
+
+O PROMPT DO NICHO abaixo é a regra principal da conversa. Ele define o estilo, a estratégia, o tom e o tipo de resposta desse contato. Siga esse prompt acima de qualquer padrão genérico.
+
+PROMPT DO NICHO: ${promptBase}
+
+DADOS DO ESTABELECIMENTO: Nome: ${nome} Endereço: ${endereco}
+
+INTENÇÃO DETECTADA: ${intencao}
+
+MENSAGEM ATUAL DO CLIENTE: ${texto}
+
+CONTEXTO: ${primeiraInteracao ? 'PRIMEIRO CONTATO. A resposta precisa começar como abordagem inicial, nunca como continuidade.' : 'JÁ HOUVE CONTATO ANTES. Só use continuidade se realmente fizer sentido.'}
+
+REGRAS IMPORTANTES:
+
+O prompt do nicho manda na resposta
+
+Se for primeiro contato, use a linguagem do próprio prompt para abertura inicial
+
+Se o prompt trouxer exemplos de abertura, siga o mesmo tipo de começo
+
+Se o prompt mandar começar com observação, comece com observação
+
+Se o prompt trouxer uma ESTRUTURA DA RESPOSTA (BASE OBRIGATÓRIA), siga essa estrutura com pequenas variações permitidas
+
+${baseObrigatoria ? 'Não adicione nada antes da abertura base do prompt. Não troque a abertura-base por outra introdução.' : 'Não invente uma abertura que contradiga o prompt.'}
+
+Não use Dando sequência no primeiro contato
+
+Não troque a abertura por saudações genéricas
+
+Não invente estrutura própria por cima do prompt
+
+Não use aspas de nenhum tipo na resposta
+
+Não use saudações tradicionais como oi, olá, bom dia, boa tarde ou boa noite
+
+A resposta inicial deve parecer uma mensagem humana completa, com 2 a 4 frases
+
+A primeira abordagem precisa ter observação + ideia + curiosidade + pergunta, quando isso estiver no prompt
+
+Não responda com título, lista, markdown ou explicações
+
+Não resuma a ideia
+
+Não corte a mensagem no meio
+
+Não deixe o texto robótico
+
+A resposta deve parecer escrita manualmente
+
+Use o nome do estabelecimento e o endereço corretamente
+
+O nome vem antes da primeira vírgula da linha do TXT
+
+O endereço é tudo que vem depois da primeira vírgula da linha do TXT
+
+Varie a escrita, mas preserve o estilo do prompt
+
+Se a intenção for contato errado, responda curto, educado e encerrando a conversa
+
+Entregue apenas a mensagem final pronta para enviar
+
+Não explique nada fora da mensagem
+`;
+}
+
+function respostaPareceCompleta(resposta, intencao, nome, endereco, primeiraInteracao) {
+  const texto = String(resposta || '').trim();
+
+  if (!texto) return false;
+  if (texto.length < 20) return false;
+  if (texto.includes('"') || texto.includes("'") || texto.includes('“') || texto.includes('”')) return false;
+
+  if (intencao === 'wrong_contact') {
+    return texto.length <= 120;
+  }
+
+  if (primeiraInteracao) {
+    if (contarFrases(texto) < 2) return false;
+    if (!texto.includes('?')) return false;
+  }
+
+  if (!texto.includes(nome)) return false;
+  if (!texto.includes(endereco)) return false;
+
+  return true;
+}
+
+async function gerarRespostaIA(texto, promptBase, dados, intencaoOriginal, numero) {
+  const { nome, endereco } = dados;
+  const estado = obterEstadoConversa(numero);
+  const perguntaContextual = detectarPerguntaContextual(texto);
+  const baseObrigatoria = promptTemBaseObrigatoria(promptBase);
+
+  if (estado.encerrada) {
+    return '';
+  }
+
+  if (perguntaContextual) {
+    return responderPerguntaContextual(perguntaContextual);
+  }
+
+  let intencao = detectarIntencao(texto, estado);
+
+  if (estado.primeiraInteracao && intencao !== 'wrong_contact' && intencao !== 'confirmacao') {
+    intencao = 'abordagem';
+  }
+
+  if (intencao === 'wrong_contact') {
+    marcarConversaEncerrada(numero);
+    return 'Desculpa, foi engano.';
+  }
+
+  const modeloInicial = escolherModelo(texto);
+  const ordemModelos = [modeloInicial, ...modelos.filter(m => m !== modeloInicial)];
+
+  const fallback = gerarFallbackHumanizado(nome, endereco, intencao, numero, estado.primeiraInteracao);
+  const instrucao = construirInstrucao(promptBase, nome, endereco, intencao, texto, estado.primeiraInteracao);
+
+  for (const modelo of ordemModelos) {
+    try {
+      console.log(`🧠 Modelo selecionado: ${modelo}`);
+
+      const response = await client.chat.completions.create({
+        model: modelo,
+        messages: [
+          { role: 'system', content: 'Você escreve mensagens curtas, naturais e comerciais, obedecendo estritamente instruções.' },
+          { role: 'user', content: instrucao },
+        ],
+        temperature: baseObrigatoria ? 0.55 : 0.8,
+        top_p: 0.9,
+        max_tokens: 220,
+      });
+
+      let resposta = limparRespostaInicial(response.choices?.[0]?.message?.content || '');
+      resposta = resposta.replace(/\s+/g, ' ').trim();
+
+      if (!respostaPareceCompleta(resposta, intencao, nome, endereco, estado.primeiraInteracao)) {
+        const reprocesso = await client.chat.completions.create({
+          model,
+          messages: [
+            { role: 'system', content: 'Você reescreve respostas incompletas em português brasileiro, seguindo instruções exatamente.' },
+            {
+              role: 'user',
+              content: `
+Reescreva a resposta abaixo obedecendo ao PROMPT DO NICHO e preservando o estilo certo.
+
+PROMPT DO NICHO: ${promptBase}
+
+DADOS DO ESTABELECIMENTO: Nome: ${nome} Endereço: ${endereco}
+
+INTENÇÃO: ${intencao}
+
+PRIMEIRO CONTATO: ${estado.primeiraInteracao ? 'sim' : 'não'}
+
+MENSAGEM ORIGINAL: ${texto}
+
+RESPOSTA INCOMPLETA A REESCREVER: ${resposta}
+
+REGRAS:
+
+Preserve o estilo do prompt
+
+Se for primeiro contato, escreva como abertura inicial, nunca como continuidade
+
+Não use saudações tradicionais
+
+Não invente abertura genérica se o prompt já indicar outra forma
+
+Inclua nome e endereço corretamente
+
+Não deixe a resposta curta demais
+
+A resposta inicial precisa ter 2 a 4 frases e uma pergunta leve
+
+Não use aspas de nenhum tipo
+
+Não use títulos, listas ou explicações
+
+Entregue apenas a mensagem final
+`,
+            },
+          ],
+          temperature: baseObrigatoria ? 0.45 : 0.7,
+          top_p: 0.9,
+          max_tokens: 220,
+        });
+
+        resposta = limparRespostaInicial(reprocesso.choices?.[0]?.message?.content || '');
+        resposta = resposta.replace(/\s+/g, ' ').trim();
+      }
+
+      resposta = removerAspas(resposta.replace(/\s+/g, ' ').trim());
+
+      if (!respostaPareceCompleta(resposta, intencao, nome, endereco, estado.primeiraInteracao)) {
+        resposta = fallback;
+      }
+
+      if (intencao === 'wrong_contact') {
+        marcarConversaEncerrada(numero);
+      }
+
+      return removerAspas(resposta);
+    } catch (err) {
+      console.log(`❌ Erro ${modelo}:`, err.message);
+      await salvarLogErroIA(modelo, promptBase, texto, err);
+
+      if (err.status === 429) continue;
+      break;
+    }
+  }
+
+  return fallback;
+}
+
+// ================= WHISPER =================
+async function transcreverAudio(buffer, numero) {
+  console.log('🎤 Áudio recebido');
+
+  if (!buffer || buffer.length < 500) {
+    console.log('⚠️ Áudio vazio');
+    return '[áudio vazio]';
+  }
+
+  const id = Date.now();
+  const input = `audio_${numero}_${id}.ogg`;
+  const wav = `audio_${numero}_${id}.wav`;
+
+  fs.writeFileSync(input, buffer);
+
+  return new Promise((resolve) => {
+    exec(`ffmpeg -y -i ${input} -ar 16000 -ac 1 -c:a pcm_s16le ${wav}`, (err) => {
+      if (err) {
+        console.log('❌ Erro ffmpeg');
+        try { fs.unlinkSync(input); } catch {}
+        return resolve('[erro áudio]');
+      }
+
+      console.log('🔄 Transcrevendo áudio...');
+      exec(`./whisper.cpp/build/bin/whisper-cli -m ./whisper.cpp/models/ggml-base.bin -f ${wav} -l pt`, (err, stdout) => {
+        try {
+          fs.unlinkSync(input);
+          fs.unlinkSync(wav);
+        } catch {}
+
+        if (err) {
+          console.log('❌ Erro transcrição');
+          return resolve('[erro transcrição]');
+        }
+
+        const texto = stdout
+          .split('\n')
+          .map(l => l.trim())
+          .filter(Boolean)
+          .map(l => l.replace(/\d{2}:\d{2}:\d{2}\.\d{3} --> .*?/g, '').trim())
+          .join(' ')
+          .trim();
+
+        console.log('📝 Áudio transcrito:', texto || '[vazio]');
+        resolve(texto || '[áudio vazio]');
+      });
+    });
+  });
+}
+
+// ================= WHATSAPP =================
+async function startWhatsApp() {
+  const authDir = './auth_info';
+  const existeSessao = fs.existsSync(authDir) && fs.readdirSync(authDir).length > 0;
+
+  const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    browser: ['Flowmize', 'Chrome', '1.0'],
+    printQRInTerminal: false,
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async (update) => {
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr && !existeSessao) {
+      console.clear();
+      qrcode.generate(qr, { small: true });
+    }
+
+    if (connection === 'open') {
+      console.log('✅ WhatsApp conectado');
+      reconnectAttempts = 0;
+      reconnecting = false;
+    }
+
+    if (connection === 'close') {
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      console.log('⚠️ Conexão fechada:', statusCode);
+
+      if (!reconnecting) {
+        reconnecting = true;
+        limparTimersBuffers();
+        limparEstadosConversa();
+
+        if (statusCode === DisconnectReason.loggedOut) {
+          try {
+            fs.rmSync(authDir, { recursive: true, force: true });
+          } catch {}
+
+          console.log('❌ Sessão expirada. Reconectando...');
+          setTimeout(() => {
+            startBot().catch(err => console.log('❌ Erro ao reiniciar bot:', err.message));
+          }, 3000);
+          return;
+        }
+
+        reconnectAttempts++;
+        const wait = Math.min(30000 * reconnectAttempts, 300000);
+
+        console.log(`🔄 Reconectando automaticamente em ${wait / 1000}s...`);
+        setTimeout(() => {
+          startBot().catch(err => console.log('❌ Erro ao reiniciar bot:', err.message));
+        }, wait);
+      }
+    }
+  });
+
+  return sock;
+}
+
+// ================= BOT =================
+async function startBot() {
+  const sock = await startWhatsApp();
+  const nichos = carregarNichos();
+
+  sock.ev.on('messages.upsert', async ({ messages }) => {
+    const msg = messages[0];
+    if (!msg?.message || msg.key.fromMe) return;
+
+    const jid = msg.key.remoteJid;
+    const numero = obterNumeroRemetente(msg, jid);
+
+    if (jid.endsWith('@g.us')) {
+      console.log(`🚫 Grupo ignorado: ${jid}`);
+      return;
+    }
+
+    const nichoAtual = obterNichoPorNumero(numero, nichos);
+    if (!nichoAtual) {
+      console.log(`🚫 Ignorado (fora do banco): ${numero}`);
+      return;
+    }
+
+    const estado = obterEstadoConversa(numero);
+    if (estado.encerrada) {
+      console.log(`🛑 Conversa encerrada para ${numero}`);
+      return;
+    }
+
+    let texto =
+      msg.message.conversation ||
+      msg.message.extendedTextMessage?.text ||
+      '';
+
+    if (msg.message.audioMessage) {
+      console.log('🎧 Mensagem de áudio detectada');
+
+      try {
+        const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
+          logger: console,
+          reuploadRequest: sock.updateMediaMessage,
+        });
+
+        const transcricao = await transcreverAudio(buffer, numero);
+        texto += `\n[ÁUDIO]: ${transcricao}`;
+      } catch (err) {
+        console.log('❌ Erro ao baixar áudio:', err.message);
+        texto += '\n[ÁUDIO]: [erro]';
+      }
+    }
+
+    console.log(`📩 Mensagem de ${numero}:`, texto);
+
+    if (!buffers[numero]) {
+      buffers[numero] = { mensagens: [], timer: null };
+    }
+
+    buffers[numero].mensagens.push(texto);
+
+    if (buffers[numero].timer) {
+      clearTimeout(buffers[numero].timer);
+    }
+
+    console.log('⏳ Aguardando novas mensagens...');
+    buffers[numero].timer = setTimeout(async () => {
+      const tudo = buffers[numero].mensagens.join('\n');
+
+      console.log('🧠 Processando mensagens:');
+      console.log(tudo);
+
+      const promptBase = obterPrompt(numero, nichos);
+      const dadosEstabelecimento = obterDadosEstabelecimento(numero, nichos);
+      const intencao = detectarIntencao(tudo, estado);
+
+      const resposta = await gerarRespostaIA(
+        tudo,
+        promptBase,
+        dadosEstabelecimento,
+        intencao,
+        numero
+      );
+
+      if (resposta) {
+        enfileirarResposta({
+          sock,
+          jid,
+          resposta,
+          numero,
+        });
+      }
+
+      delete buffers[numero];
+    }, tempoDebounce());
+  });
+
+  console.log('🤖 BOT FULL COM NICHOS ATIVO');
+}
+
+startBot();

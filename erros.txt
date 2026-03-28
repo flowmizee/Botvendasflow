@@ -1,0 +1,30 @@
+559434351122 | Cannot read properties of undefined (reading 'id')
+559492218843 | Cannot read properties of undefined (reading 'id')
+559137521635 | Cannot read properties of undefined (reading 'id')
+559193031245 | Cannot read properties of undefined (reading 'id')
+559137521635 | Cannot read properties of undefined (reading 'id')
+559137521321 | Cannot read properties of undefined (reading 'id')
+559481334455 | Cannot read properties of undefined (reading 'id')
+559481156672 | Cannot read properties of undefined (reading 'id')
+559481552010 | Cannot read properties of undefined (reading 'id')
+559492114455 | Cannot read properties of undefined (reading 'id')
+559191291328 | Cannot read properties of undefined (reading 'id')
+559191044254 | Connection Closed
+559434351234 | Connection Closed
+559391884455 | Connection Closed
+559981176335 | Connection Closed
+559481156672 | Connection Closed
+559335442030 | Connection Closed
+559481156672 | Connection Closed
+559391223456 | Connection Closed
+559391313900 | Connection Closed
+559391884455 | Connection Closed
+559391110011 | Connection Closed
+559881420070 | Connection Closed
+559481667788 | Connection Closed
+559391576300 | Connection Closed
+559335442211 | Connection Closed
+559981176335 | Connection Closed
+559335442030 | Connection Closed
+559391448877 | Connection Closed
+559391774455 | Connection Closed

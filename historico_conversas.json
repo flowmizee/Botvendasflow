@@ -1,0 +1,14 @@
+{
+  "559881420070": [
+    {
+      "role": "cliente",
+      "texto": "Opa! Não é ele",
+      "ts": 1774712931188
+    },
+    {
+      "role": "bot",
+      "texto": "Desculpa, foi engano.",
+      "ts": 1774713012133
+    }
+  ]
+}
